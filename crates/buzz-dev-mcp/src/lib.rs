@@ -170,6 +170,20 @@ async fn async_main(cmd: String) -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(buzz_cli::run_from_args(std::env::args()).await);
     }
 
+    // Run the delivery probe before MCP initialization. This process is
+    // launched inside the model runtime's sandbox, so DNS, proxy, auth, and
+    // relay reachability are tested at the same boundary as `buzz messages
+    // send` for Codex, Claude, Goose, and buzz-agent alike. A failed probe
+    // aborts session creation; the ACP harness converts that failed startup
+    // into the visible delivery-degraded escalation.
+    if std::env::var("BUZZ_DELIVERY_PREFLIGHT").ok().as_deref() == Some("1") {
+        if let Err(error) = buzz_cli::delivery_preflight_from_env().await {
+            return Err(
+                std::io::Error::other(format!("BUZZ_DELIVERY_PREFLIGHT_FAILED: {error}")).into(),
+            );
+        }
+    }
+
     // MCP server mode — safe to init tracing now.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

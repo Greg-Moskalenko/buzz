@@ -60,6 +60,52 @@ where
     }
 }
 
+/// Exercise the authenticated relay query path used by `buzz messages send`.
+///
+/// This is intentionally a library entry point rather than a user-facing CLI
+/// subcommand: buzz-dev-mcp invokes it from its hidden startup hook while the
+/// MCP process is inside the model runtime's sandbox. The impossible event ID
+/// keeps the probe read-only while still covering DNS, HTTP, NIP-98 signing,
+/// and owner-attestation headers.
+pub async fn delivery_preflight_from_env() -> Result<(), String> {
+    let relay_url = std::env::var("BUZZ_RELAY_URL")
+        .map_err(|_| "BUZZ_RELAY_URL is not configured".to_string())?;
+    let private_key = std::env::var("BUZZ_PRIVATE_KEY")
+        .map_err(|_| "BUZZ_PRIVATE_KEY is not configured".to_string())?;
+    let keys = Keys::parse(&private_key).map_err(|e| format!("invalid BUZZ_PRIVATE_KEY: {e}"))?;
+
+    let (auth_tag, auth_tag_json) = match std::env::var("BUZZ_AUTH_TAG") {
+        Ok(input) if !input.is_empty() => {
+            let json = normalize_auth_tag_input(&input);
+            let tag = buzz_sdk::nip_oa::parse_auth_tag(&json)
+                .map_err(|e| format!("BUZZ_AUTH_TAG is malformed: {e}"))?;
+            buzz_sdk::nip_oa::verify_auth_tag(&json, &keys.public_key())
+                .map_err(|e| format!("BUZZ_AUTH_TAG verification failed: {e}"))?;
+            let canonical = serde_json::to_string(tag.as_slice())
+                .map_err(|e| format!("BUZZ_AUTH_TAG serialization failed: {e}"))?;
+            (Some(tag), Some(canonical))
+        }
+        _ => (None, None),
+    };
+
+    // ACP passes the WebSocket relay URL through to MCP (for example
+    // `wss://relay.example`). The CLI's HTTP bridge uses the same base URL
+    // after translating it to https/http, just like the normal CLI entrypoint.
+    let client = BuzzClient::new(
+        client::normalize_relay_url(&relay_url),
+        keys,
+        auth_tag,
+        auth_tag_json,
+    )
+    .map_err(|e| format!("client setup failed: {e}"))?;
+    let impossible_id = "00".repeat(32);
+    client
+        .query(&serde_json::json!({ "ids": [impossible_id] }))
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("relay query failed: {e}"))
+}
+
 #[derive(Parser)]
 #[command(
     name = "buzz",

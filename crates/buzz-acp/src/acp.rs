@@ -8,12 +8,16 @@
 //! 4. [`AcpClient::session_prompt_with_idle_timeout`] — send prompt with idle/hard deadline, return stop reason
 //! 5. [`AcpClient::session_cancel`] / [`AcpClient::cancel_with_cleanup`] — cancel in-flight turn
 
+use std::collections::HashMap;
+
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
+use uuid::Uuid;
 
 use crate::observer::{ObserverContext, ObserverHandle};
+use crate::relay::DeliveryContract;
 use crate::usage::{TurnUsage, UsageTracker};
 
 /// Maximum allowed size of a single NDJSON line from the agent's stdout.
@@ -121,6 +125,111 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
     AcpError::AgentError { code, message }
 }
 
+/// Identify the outbound Buzz message tool from the initial tool-call update.
+///
+/// `buzz-agent` normally exposes the dev MCP shell as `shell`, so the command
+/// text is the useful discriminator. Other ACP adapters may expose a direct
+/// messages tool; the qualified-name variants are accepted as well. This is
+/// intentionally narrow so an unrelated tool containing the word "send" does
+/// not mark the delivery contract healthy or degraded.
+fn is_delivery_send_tool(update: &serde_json::Value) -> bool {
+    const TOOL_FIELDS: [&str; 11] = [
+        "/rawInput/command",
+        "/rawInput/name",
+        "/rawInput/tool",
+        "/arguments/command",
+        "/arguments/name",
+        "/input/command",
+        "/input/name",
+        "/name",
+        "/title",
+        "/toolName",
+        "/tool",
+    ];
+    TOOL_FIELDS
+        .iter()
+        .filter_map(|path| update.pointer(path))
+        .any(|value| {
+            value.as_str().map(|text| {
+                let text = text.to_ascii_lowercase();
+                text.contains("buzz messages send")
+                    || text.contains("messages_send")
+                    || text.contains("messages.send")
+                    || text.contains("send_message")
+            }) == Some(true)
+        })
+}
+
+/// Extract the channel named by a shell-style `buzz messages send` call.
+/// Routing tools can act on a channel different from the inbound event's
+/// channel, so escalation must prefer this explicit target.
+fn delivery_channel_id(update: &serde_json::Value) -> Option<Uuid> {
+    for path in [
+        "/rawInput/channel",
+        "/rawInput/channelId",
+        "/rawInput/channel_id",
+        "/arguments/channel",
+        "/arguments/channelId",
+        "/arguments/channel_id",
+    ] {
+        if let Some(value) = update.pointer(path).and_then(|value| value.as_str()) {
+            if let Ok(channel_id) = value.parse() {
+                return Some(channel_id);
+            }
+        }
+    }
+
+    for path in [
+        "/rawInput/command",
+        "/rawInput/cmd",
+        "/arguments/command",
+        "/input/command",
+    ] {
+        let Some(command) = update.pointer(path).and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let tokens: Vec<&str> = command
+            .split_whitespace()
+            .map(|token| token.trim_matches(['\'', '"']))
+            .collect();
+        for (index, token) in tokens.iter().enumerate() {
+            let candidate = token.strip_prefix("--channel=").or_else(|| {
+                (*token == "--channel")
+                    .then(|| tokens.get(index + 1).copied())
+                    .flatten()
+            });
+            if let Some(candidate) = candidate {
+                if let Ok(channel_id) = candidate.parse() {
+                    return Some(channel_id);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract a bounded human-readable error from a terminal tool update.
+fn delivery_error_detail(update: &serde_json::Value, status: &str) -> String {
+    let paths = [
+        "/rawOutput/error",
+        "/error",
+        "/content/0/content/text",
+        "/content/0/text",
+    ];
+    for path in paths {
+        if let Some(value) = update.pointer(path) {
+            if let Some(text) = value.as_str() {
+                if !text.trim().is_empty() {
+                    return text.to_owned();
+                }
+            } else if !value.is_null() {
+                return value.to_string();
+            }
+        }
+    }
+    format!("send tool returned terminal status {status}")
+}
+
 fn build_initialize_params() -> serde_json::Value {
     serde_json::json!({
         "protocolVersion": 2,
@@ -211,6 +320,20 @@ pub struct AcpClient {
     /// deltas. Both goose and buzz-agent emit this notification; goose gates
     /// on client capability advertisement, buzz-agent emits unconditionally.
     goose_usage: UsageTracker,
+    /// Tool calls observed during the current ACP turn. The map lets the
+    /// terminal update correlate a failed result with the original tool
+    /// input, because most adapters omit the tool title from
+    /// `tool_call_update`.
+    delivery_tool_calls: HashMap<String, DeliveryToolCall>,
+    /// Shared harness-side delivery contract, installed by the pool after
+    /// spawn. Helper/model-only clients leave this unset.
+    delivery_contract: Option<std::sync::Arc<DeliveryContract>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeliveryToolCall {
+    is_send: bool,
+    channel_id: Option<Uuid>,
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -550,6 +673,8 @@ impl AcpClient {
             steering_supported: false,
             steer_rx: None,
             goose_usage: UsageTracker::default(),
+            delivery_tool_calls: HashMap::new(),
+            delivery_contract: None,
         })
     }
 
@@ -557,6 +682,15 @@ impl AcpClient {
     pub fn set_observer(&mut self, observer: Option<ObserverHandle>, agent_index: usize) {
         self.observer = observer;
         self.observer_agent_index = Some(agent_index);
+    }
+
+    /// Install the harness-side delivery contract used for preflight health,
+    /// failure escalation, and delivery-gated presence.
+    pub(crate) fn set_delivery_contract(
+        &mut self,
+        delivery_contract: std::sync::Arc<DeliveryContract>,
+    ) {
+        self.delivery_contract = Some(delivery_contract);
     }
 
     /// Update metadata that will be attached to subsequent raw wire events.
@@ -1736,6 +1870,10 @@ impl AcpClient {
                 false
             }
             "tool_call" => {
+                let tool_id = update
+                    .get("toolCallId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
                 let title = update
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -1744,6 +1882,13 @@ impl AcpClient {
                     .get("kind")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
+                self.delivery_tool_calls.insert(
+                    tool_id.to_string(),
+                    DeliveryToolCall {
+                        is_send: is_delivery_send_tool(update),
+                        channel_id: delivery_channel_id(update),
+                    },
+                );
                 tracing::info!(target: "acp::tool", "tool_call: {title} ({kind})");
                 true
             }
@@ -1754,6 +1899,61 @@ impl AcpClient {
                     .unwrap_or("?");
                 let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                 tracing::info!(target: "acp::tool", "tool_call_update: {tool_id} → {status}");
+
+                let terminal = matches!(status, "completed" | "failed" | "cancelled");
+                let known_delivery_tool = self.delivery_tool_calls.get(tool_id).copied();
+                let detected_delivery_tool = known_delivery_tool.unwrap_or(DeliveryToolCall {
+                    is_send: is_delivery_send_tool(update),
+                    channel_id: delivery_channel_id(update),
+                });
+                if !terminal {
+                    if known_delivery_tool.is_none() {
+                        self.delivery_tool_calls
+                            .insert(tool_id.to_string(), detected_delivery_tool);
+                    }
+                    return false;
+                }
+                let is_delivery_send = self
+                    .delivery_tool_calls
+                    .remove(tool_id)
+                    .unwrap_or(detected_delivery_tool);
+                if terminal && is_delivery_send.is_send {
+                    let is_error = status == "failed"
+                        || status == "cancelled"
+                        || update
+                            .pointer("/rawOutput/isError")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                    if let Some(contract) = self.delivery_contract.as_ref() {
+                        if is_error {
+                            let detail = delivery_error_detail(update, status);
+                            let channel_id = is_delivery_send.channel_id.or_else(|| {
+                                self.observer_context
+                                    .channel_id
+                                    .as_deref()
+                                    .and_then(|value| value.parse().ok())
+                            });
+                            self.observe(
+                                "delivery_tool_failure",
+                                serde_json::json!({
+                                    "toolCallId": tool_id,
+                                    "status": status,
+                                    "error": detail,
+                                }),
+                            );
+                            contract.report_send_failure(channel_id, &detail);
+                        } else {
+                            contract.report_send_success();
+                            self.observe(
+                                "delivery_tool_success",
+                                serde_json::json!({
+                                    "toolCallId": tool_id,
+                                    "status": status,
+                                }),
+                            );
+                        }
+                    }
+                }
                 false
             }
             "plan" => {
@@ -2255,6 +2455,61 @@ fn configure_no_window(cmd: &mut tokio::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_send_tool_detection_is_narrow() {
+        assert!(is_delivery_send_tool(&serde_json::json!({
+            "title": "shell",
+            "rawInput": {"command": "buzz messages send --channel abc --content hi"}
+        })));
+        assert!(is_delivery_send_tool(&serde_json::json!({
+            "name": "messages_send",
+            "arguments": {}
+        })));
+        assert!(!is_delivery_send_tool(&serde_json::json!({
+            "title": "shell",
+            "rawInput": {"command": "buzz messages get --channel abc"}
+        })));
+        assert!(!is_delivery_send_tool(&serde_json::json!({
+            "title": "send email",
+            "rawInput": {"command": "mail --send"}
+        })));
+        assert!(!is_delivery_send_tool(&serde_json::json!({
+            "title": "shell",
+            "rawOutput": {"error": "try `buzz messages send` after reconnecting"}
+        })));
+    }
+
+    #[test]
+    fn delivery_channel_id_prefers_explicit_tool_target() {
+        let inbound = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let update = serde_json::json!({
+            "rawInput": {
+                "command": format!(
+                    "buzz messages send --channel {} --content hi",
+                    target
+                )
+            }
+        });
+        assert_eq!(delivery_channel_id(&update), Some(target));
+        assert_ne!(delivery_channel_id(&update), Some(inbound));
+    }
+
+    #[test]
+    fn delivery_error_detail_prefers_error_and_falls_back_to_status() {
+        let update = serde_json::json!({
+            "rawOutput": {"error": "DNS lookup failed"}
+        });
+        assert_eq!(
+            delivery_error_detail(&update, "failed"),
+            "DNS lookup failed"
+        );
+        assert_eq!(
+            delivery_error_detail(&serde_json::json!({}), "cancelled"),
+            "send tool returned terminal status cancelled"
+        );
+    }
 
     #[test]
     fn stop_reason_parses_all_known_values() {

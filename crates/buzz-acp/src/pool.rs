@@ -40,7 +40,7 @@ use crate::queue::{
     CancelReason, ContextMessage, ConversationContext, FlushBatch, PromptChannelInfo,
     PromptProfile, PromptProfileLookup, ThreadTags,
 };
-use crate::relay::{ChannelInfo, RestClient};
+use crate::relay::{ChannelInfo, DeliveryContract, RestClient};
 
 /// Window within which agent activity before a hard-cap death qualifies
 /// the turn as "recently active" (eligible for requeue instead of dead-letter).
@@ -564,6 +564,8 @@ pub struct PromptContext {
     /// the desktop keys per (agent, relay) pair, e.g. `session_config_captured`,
     /// mirroring the `managed_agent_runtime_lifecycle` frames.
     pub relay_url: String,
+    /// Shared delivery health and harness-native failure escalation contract.
+    pub delivery_contract: Arc<DeliveryContract>,
 }
 
 impl AgentPool {
@@ -1405,6 +1407,9 @@ pub async fn run_prompt_task(
         PromptSource::Channel(channel_id) => Some(*channel_id),
         PromptSource::Heartbeat => None,
     };
+    if let Some(channel_id) = observer_channel_id {
+        ctx.delivery_contract.note_active_channel(channel_id);
+    }
     let turn_started_at = chrono::Utc::now().to_rfc3339();
     agent.acp.set_observer_context(observer::context_for_turn(
         observer_channel_id,
@@ -1623,9 +1628,20 @@ pub async fn run_prompt_task(
                         if let Some((pending_cid, section)) = pending_canvas.take() {
                             agent.state.canvas_sections.insert(pending_cid, section);
                         }
+                        // buzz-dev-mcp runs the delivery preflight before MCP
+                        // initialization, inside the runtime sandbox. A
+                        // successful session means the real sandboxed send
+                        // path passed that gate.
+                        ctx.delivery_contract.mark_healthy();
                         (sid, true)
                     }
                     Err(AcpError::AgentExited) => {
+                        if !ctx.delivery_contract.is_healthy() {
+                            ctx.delivery_contract.report_send_failure(
+                                Some(*cid),
+                                "delivery preflight failed before session creation: agent exited",
+                            );
+                        }
                         agent.state.invalidate_all();
                         send_prompt_result(
                             &result_tx,
@@ -1640,6 +1656,12 @@ pub async fn run_prompt_task(
                     Err(e) => {
                         // Session creation failed; pending canvas was never committed,
                         // so the next retry will re-fetch a fresh revision.
+                        if !ctx.delivery_contract.is_healthy() {
+                            ctx.delivery_contract.report_send_failure(
+                                Some(*cid),
+                                &format!("delivery preflight failed before session creation: {e}"),
+                            );
+                        }
                         send_prompt_result(
                             &result_tx,
                             &turn_id,
@@ -1667,9 +1689,16 @@ pub async fn run_prompt_task(
                             agent.index
                         );
                         agent.state.heartbeat_session = Some(sid.clone());
+                        ctx.delivery_contract.mark_healthy();
                         (sid, true)
                     }
                     Err(AcpError::AgentExited) => {
+                        if !ctx.delivery_contract.is_healthy() {
+                            ctx.delivery_contract.report_send_failure(
+                                None,
+                                "delivery preflight failed before heartbeat session creation: agent exited",
+                            );
+                        }
                         agent.state.invalidate_all();
                         send_prompt_result(
                             &result_tx,
@@ -1682,6 +1711,14 @@ pub async fn run_prompt_task(
                         return;
                     }
                     Err(e) => {
+                        if !ctx.delivery_contract.is_healthy() {
+                            ctx.delivery_contract.report_send_failure(
+                                None,
+                                &format!(
+                                    "delivery preflight failed before heartbeat session creation: {e}"
+                                ),
+                            );
+                        }
                         send_prompt_result(
                             &result_tx,
                             &turn_id,
@@ -6542,6 +6579,7 @@ mod tests {
             memory_enabled: false,
             harness_name: "goose".to_string(),
             relay_url: "ws://127.0.0.1:3000".to_string(),
+            delivery_contract: Arc::new(DeliveryContract::new(agent_keys.clone(), None, false)),
         }
     }
 

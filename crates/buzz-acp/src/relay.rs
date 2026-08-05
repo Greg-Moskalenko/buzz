@@ -22,7 +22,8 @@
 //! channel. `next_event()` reads from the event receiver.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Default capacity of the event channel from background task to harness.
 /// Override with `BUZZ_ACP_EVENT_BUFFER` env var at startup.
@@ -110,8 +111,6 @@ const DRAIN_BUDGET_PER_ITER: usize = 1;
 /// this covers ~40 s of gating; beyond that the oldest frames are dropped with
 /// visible accounting (`gated_observer_dropped`).
 const GATED_OBSERVER_QUEUE_CAP: usize = 256;
-
-use std::time::Instant;
 
 use buzz_core::kind::{
     KIND_AGENT_OBSERVER_FRAME, KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION,
@@ -569,6 +568,410 @@ pub struct HarnessRelay {
 #[derive(Clone)]
 pub struct RelayEventPublisher {
     cmd_tx: mpsc::Sender<RelayCommand>,
+}
+
+/// Shared delivery contract for the agent process and the harness.
+///
+/// The agent runtime performs the delivery preflight and reports terminal
+/// `buzz messages send` failures through this object. The harness owns the
+/// publisher slot, so a failure notice never needs to open a second relay
+/// connection from the sandboxed tool process.
+#[derive(Clone)]
+pub(crate) struct DeliveryContract {
+    state: Arc<std::sync::atomic::AtomicU8>,
+    last_verified: Arc<Mutex<Option<Instant>>>,
+    escalated_channels: Arc<Mutex<HashSet<Uuid>>>,
+    in_flight_escalations: Arc<Mutex<HashSet<Uuid>>>,
+    pending_escalations: Arc<Mutex<HashMap<Uuid, String>>>,
+    pending_unrouted_failure: Arc<Mutex<Option<String>>>,
+    last_active_channel: Arc<Mutex<Option<Uuid>>>,
+    default_channel: Arc<Mutex<Option<Uuid>>>,
+    publisher: Arc<Mutex<Option<RelayEventPublisher>>>,
+    rest_client: Arc<Mutex<Option<RestClient>>>,
+    keys: Keys,
+    message_prefix: Option<String>,
+    requires_preflight: bool,
+    proof_ttl: Duration,
+}
+
+const DELIVERY_UNKNOWN: u8 = 0;
+const DELIVERY_HEALTHY: u8 = 1;
+const DELIVERY_DEGRADED: u8 = 2;
+const DELIVERY_PROOF_TTL: Duration = Duration::from_secs(120);
+
+/// Presence is republished every minute, but a quiet notification agent may
+/// only exercise its real send path on an hourly heartbeat. Keep a healthy
+/// proof through that interval; any observed send/preflight failure still
+/// flips the state to `away` immediately.
+pub(crate) fn delivery_proof_ttl(heartbeat_interval_secs: u64) -> Duration {
+    DELIVERY_PROOF_TTL.max(Duration::from_secs(
+        heartbeat_interval_secs.saturating_add(60),
+    ))
+}
+
+impl DeliveryContract {
+    #[cfg(test)]
+    pub(crate) fn new(
+        keys: Keys,
+        message_prefix: Option<String>,
+        requires_preflight: bool,
+    ) -> Self {
+        Self::with_proof_ttl(keys, message_prefix, requires_preflight, DELIVERY_PROOF_TTL)
+    }
+
+    pub(crate) fn with_proof_ttl(
+        keys: Keys,
+        message_prefix: Option<String>,
+        requires_preflight: bool,
+        proof_ttl: Duration,
+    ) -> Self {
+        Self {
+            state: Arc::new(std::sync::atomic::AtomicU8::new(DELIVERY_UNKNOWN)),
+            last_verified: Arc::new(Mutex::new(None)),
+            escalated_channels: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_escalations: Arc::new(Mutex::new(HashSet::new())),
+            pending_escalations: Arc::new(Mutex::new(HashMap::new())),
+            pending_unrouted_failure: Arc::new(Mutex::new(None)),
+            last_active_channel: Arc::new(Mutex::new(None)),
+            default_channel: Arc::new(Mutex::new(None)),
+            publisher: Arc::new(Mutex::new(None)),
+            rest_client: Arc::new(Mutex::new(None)),
+            keys,
+            message_prefix,
+            requires_preflight,
+            proof_ttl,
+        }
+    }
+
+    /// Set the channel used when a heartbeat has no channel-local context.
+    /// Prefer a discovered owner DM, with a subscribed channel as fallback.
+    pub(crate) fn set_default_channel(&self, channel_id: Option<Uuid>) {
+        if let Ok(mut default) = self.default_channel.lock() {
+            *default = channel_id;
+        }
+        // Discovery can complete after the relay transports are installed.
+        // Flush both the channel-less startup buffer and any transport-failed
+        // notices immediately instead of waiting for the next presence tick.
+        self.flush_pending_escalations();
+    }
+
+    /// Remember the most recently active channel for channel-less heartbeat
+    /// failures. This is more useful than publishing only a presence change.
+    pub(crate) fn note_active_channel(&self, channel_id: Uuid) {
+        if let Ok(mut last_active) = self.last_active_channel.lock() {
+            *last_active = Some(channel_id);
+        }
+        self.flush_unrouted_failure(Some(channel_id));
+    }
+
+    /// Attach the already-connected harness publisher. This is intentionally
+    /// separate from construction because the agent pool starts before the
+    /// relay connection is established.
+    pub(crate) fn install_publisher(&self, publisher: RelayEventPublisher) {
+        if let Ok(mut slot) = self.publisher.lock() {
+            *slot = Some(publisher);
+        }
+        // Custom MCP configurations without the managed dev-MCP have no
+        // harness-owned subprocess probe to await; retain the historical
+        // relay-publisher readiness behavior for those explicitly opted-in
+        // setups. Managed Codex/Claude delivery uses the strict path.
+        if !self.requires_preflight {
+            self.mark_healthy();
+        }
+        self.flush_pending_escalations();
+    }
+
+    /// Attach the harness HTTP bridge as the durable escalation publisher.
+    /// The WebSocket publisher is optimized for ephemeral events and may
+    /// discard them while disconnected or rate-gated.
+    pub(crate) fn install_rest_client(&self, rest_client: RestClient) {
+        if let Ok(mut slot) = self.rest_client.lock() {
+            *slot = Some(rest_client);
+        }
+        self.flush_pending_escalations();
+    }
+
+    /// Mark the actual send path healthy after a successful preflight or send.
+    pub(crate) fn mark_healthy(&self) {
+        use std::sync::atomic::Ordering;
+
+        self.state.store(DELIVERY_HEALTHY, Ordering::Release);
+        if let Ok(mut verified) = self.last_verified.lock() {
+            *verified = Some(Instant::now());
+        }
+        if let Ok(mut channels) = self.escalated_channels.lock() {
+            channels.clear();
+        }
+        // A successful real send/preflight supersedes notices queued during a
+        // prior outage. Retaining them would make the next retry tick
+        // re-degrade an already healthy contract and emit a false alert.
+        if let Ok(mut pending) = self.pending_escalations.lock() {
+            pending.clear();
+        }
+        if let Ok(mut pending) = self.pending_unrouted_failure.lock() {
+            *pending = None;
+        }
+    }
+
+    /// Mark delivery degraded. The state is fail-closed until a later
+    /// positive preflight or successful send refreshes the proof.
+    pub(crate) fn mark_degraded(&self) {
+        use std::sync::atomic::Ordering;
+
+        self.state.store(DELIVERY_DEGRADED, Ordering::Release);
+        if let Ok(mut verified) = self.last_verified.lock() {
+            *verified = None;
+        }
+    }
+
+    /// Return whether delivery has a recent positive proof.
+    pub(crate) fn is_healthy(&self) -> bool {
+        use std::sync::atomic::Ordering;
+
+        if self.state.load(Ordering::Acquire) != DELIVERY_HEALTHY {
+            return false;
+        }
+        self.last_verified
+            .lock()
+            .ok()
+            .and_then(|verified| *verified)
+            .is_some_and(|verified| verified.elapsed() <= self.proof_ttl)
+    }
+
+    /// Presence is deliberately conservative: unknown or stale delivery
+    /// health is represented as `away`, never as healthy `online`.
+    pub(crate) fn presence_status(&self) -> &'static str {
+        if self.is_healthy() {
+            "online"
+        } else {
+            "away"
+        }
+    }
+
+    /// Record a successful real send-tool result.
+    pub(crate) fn report_send_success(&self) {
+        self.mark_healthy();
+    }
+
+    /// Escalate a failed delivery through the harness-owned bridge.
+    ///
+    /// Escalation is once per channel per healthy period after confirmed
+    /// acceptance. An in-flight attempt suppresses concurrent duplicates, but
+    /// a failed attempt is released so the next failure can retry it.
+    pub(crate) fn report_send_failure(&self, channel_id: Option<Uuid>, detail: &str) {
+        self.mark_degraded();
+
+        let channel_id = channel_id
+            .or_else(|| self.last_active_channel.lock().ok().and_then(|id| *id))
+            .or_else(|| self.default_channel.lock().ok().and_then(|id| *id));
+        let Some(channel_id) = channel_id else {
+            let detail = sanitize_delivery_detail(detail);
+            if let Ok(mut pending) = self.pending_unrouted_failure.lock() {
+                *pending = Some(detail);
+            }
+            tracing::warn!("delivery failure queued until a fallback channel is known");
+            return;
+        };
+
+        let should_start = self
+            .escalated_channels
+            .lock()
+            .ok()
+            .is_none_or(|channels| !channels.contains(&channel_id))
+            && self
+                .in_flight_escalations
+                .lock()
+                .map(|mut channels| channels.insert(channel_id))
+                .unwrap_or(true);
+        if !should_start {
+            return;
+        }
+
+        let rest_client = self.rest_client.lock().ok().and_then(|slot| slot.clone());
+        let publisher = self.publisher.lock().ok().and_then(|slot| slot.clone());
+        let detail = sanitize_delivery_detail(detail);
+        if rest_client.is_none() && publisher.is_none() {
+            if let Ok(mut pending) = self.pending_escalations.lock() {
+                pending.insert(channel_id, detail);
+            }
+            tracing::warn!(channel = %channel_id, "delivery failure queued until harness publisher is installed");
+            return;
+        }
+        self.spawn_escalation(channel_id, detail, rest_client, publisher);
+    }
+
+    /// Drain failures observed while the pool was starting before the relay
+    /// publisher/HTTP bridge had been installed. This closes the startup race
+    /// without opening another socket from the sandboxed runtime.
+    pub(crate) fn flush_pending_escalations(&self) {
+        let fallback_channel = self
+            .last_active_channel
+            .lock()
+            .ok()
+            .and_then(|id| *id)
+            .or_else(|| self.default_channel.lock().ok().and_then(|id| *id));
+        self.flush_unrouted_failure(fallback_channel);
+
+        let rest_client = self.rest_client.lock().ok().and_then(|slot| slot.clone());
+        let publisher = self.publisher.lock().ok().and_then(|slot| slot.clone());
+        if rest_client.is_none() && publisher.is_none() {
+            return;
+        }
+        let pending = self
+            .pending_escalations
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        for (channel_id, detail) in pending {
+            if let Ok(mut in_flight) = self.in_flight_escalations.lock() {
+                in_flight.remove(&channel_id);
+            }
+            self.report_send_failure(Some(channel_id), &detail);
+        }
+    }
+
+    fn flush_unrouted_failure(&self, channel_id: Option<Uuid>) {
+        let Some(channel_id) = channel_id else {
+            return;
+        };
+        let detail = self
+            .pending_unrouted_failure
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take());
+        if let Some(detail) = detail {
+            self.report_send_failure(Some(channel_id), &detail);
+        }
+    }
+
+    fn escalation_succeeded(&self, channel_id: Uuid) {
+        if let Ok(mut in_flight) = self.in_flight_escalations.lock() {
+            in_flight.remove(&channel_id);
+        }
+        if let Ok(mut escalated) = self.escalated_channels.lock() {
+            escalated.insert(channel_id);
+        }
+        if let Ok(mut pending) = self.pending_escalations.lock() {
+            pending.remove(&channel_id);
+        }
+    }
+
+    fn escalation_failed(&self, channel_id: Uuid, detail: String) {
+        if let Ok(mut in_flight) = self.in_flight_escalations.lock() {
+            in_flight.remove(&channel_id);
+        }
+        // A real send/preflight may have recovered while this older
+        // escalation was still in flight. Do not resurrect its stale notice
+        // after recovery; a later genuine failure will create a fresh one.
+        if self.is_healthy() {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_escalations.lock() {
+            pending.insert(channel_id, detail);
+        }
+    }
+
+    fn spawn_escalation(
+        &self,
+        channel_id: Uuid,
+        detail: String,
+        rest_client: Option<RestClient>,
+        publisher: Option<RelayEventPublisher>,
+    ) {
+        let prefix = self.message_prefix.as_deref().unwrap_or("");
+        let content = if prefix.is_empty() {
+            format!("delivery DEGRADED: {detail}")
+        } else {
+            format!("{prefix}delivery DEGRADED: {detail}")
+        };
+        let keys = self.keys.clone();
+        let contract = self.clone();
+        let retry_detail = detail.clone();
+        tokio::spawn(async move {
+            let builder = match buzz_sdk::build_message(channel_id, &content, None, &[], false, &[])
+            {
+                Ok(builder) => builder,
+                Err(error) => {
+                    tracing::error!(channel = %channel_id, "failed to build delivery escalation: {error}");
+                    contract.escalation_failed(channel_id, retry_detail);
+                    return;
+                }
+            };
+            let event = match builder.sign_with_keys(&keys) {
+                Ok(event) => event,
+                Err(error) => {
+                    tracing::error!(channel = %channel_id, "failed to sign delivery escalation: {error}");
+                    contract.escalation_failed(channel_id, retry_detail);
+                    return;
+                }
+            };
+            let result = if let Some(rest_client) = rest_client {
+                match rest_client.submit_event(&event).await {
+                    Ok(response)
+                        if response.get("accepted").and_then(Value::as_bool) == Some(false) =>
+                    {
+                        let message = response
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("relay rejected the escalation");
+                        tracing::error!(channel = %channel_id, "HTTP bridge rejected delivery escalation: {message}");
+                        if let Some(publisher) = publisher {
+                            publisher
+                                .publish_event(event)
+                                .await
+                                .map_err(|error| error.to_string())
+                        } else {
+                            Err(message.to_string())
+                        }
+                    }
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        tracing::error!(channel = %channel_id, "failed to submit delivery escalation through HTTP bridge: {error}");
+                        if let Some(publisher) = publisher {
+                            publisher
+                                .publish_event(event)
+                                .await
+                                .map_err(|fallback| fallback.to_string())
+                        } else {
+                            Err(error.to_string())
+                        }
+                    }
+                }
+            } else if let Some(publisher) = publisher {
+                publisher
+                    .publish_event(event)
+                    .await
+                    .map_err(|error| error.to_string())
+            } else {
+                Err("no harness delivery publisher installed".to_string())
+            };
+            match result {
+                Ok(()) => contract.escalation_succeeded(channel_id),
+                Err(error) => {
+                    tracing::error!(channel = %channel_id, "all delivery escalation transports failed: {error}");
+                    contract.escalation_failed(channel_id, retry_detail);
+                }
+            }
+        });
+    }
+}
+
+fn sanitize_delivery_detail(detail: &str) -> String {
+    const MAX_DETAIL_BYTES: usize = 512;
+    let mut compact = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.len() > MAX_DETAIL_BYTES {
+        let mut cut = MAX_DETAIL_BYTES;
+        while cut > 0 && !compact.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        compact.truncate(cut);
+        compact.push('…');
+    }
+    if compact.is_empty() {
+        "send tool returned an error".to_string()
+    } else {
+        compact
+    }
 }
 
 impl RelayEventPublisher {
@@ -4046,6 +4449,277 @@ mod tests {
             relay_ws_to_http("wss://relay.example.com:4000/ws"),
             "https://relay.example.com:4000/ws"
         );
+    }
+
+    #[tokio::test]
+    async fn delivery_failure_escalates_once_and_gates_presence() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let contract = DeliveryContract::new(keys.clone(), Some("hi sir — ".into()), true);
+        let (publisher, mut events) = RelayEventPublisher::test_pair();
+        contract.install_publisher(publisher);
+
+        assert_eq!(contract.presence_status(), "away");
+        contract.report_send_failure(Some(channel_id), "dns lookup failed");
+        assert_eq!(contract.presence_status(), "away");
+
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("delivery escalation should be published")
+            .expect("test publisher should stay open");
+        assert_eq!(event.kind.as_u16(), 9);
+        assert_eq!(event.pubkey, keys.public_key());
+        assert!(event.verify().is_ok());
+        assert_eq!(
+            event.content,
+            "hi sir — delivery DEGRADED: dns lookup failed"
+        );
+        assert!(event.tags.iter().any(|tag| {
+            tag.as_slice().first().map(String::as_str) == Some("h")
+                && tag.as_slice().get(1).map(String::as_str)
+                    == Some(channel_id.to_string().as_str())
+        }));
+
+        // Repeated failures in the same degraded period must not flood the
+        // channel with identical notices.
+        contract.report_send_failure(Some(channel_id), "dns lookup failed again");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), events.recv())
+                .await
+                .is_err()
+        );
+
+        contract.mark_healthy();
+        assert_eq!(contract.presence_status(), "online");
+    }
+
+    #[tokio::test]
+    async fn failed_escalation_is_retried_after_transport_recovers() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let contract = DeliveryContract::new(keys, None, true);
+
+        // A closed publisher makes the first escalation fail. The channel is
+        // left pending rather than permanently marked as escalated.
+        let (broken_tx, broken_rx) = mpsc::channel(1);
+        drop(broken_rx);
+        let broken_publisher = RelayEventPublisher { cmd_tx: broken_tx };
+        contract.install_publisher(broken_publisher);
+        contract.report_send_failure(Some(channel_id), "first transport failure");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if contract
+                    .pending_escalations
+                    .lock()
+                    .map(|pending| pending.contains_key(&channel_id))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("failed escalation should remain pending for retry");
+
+        // Replacing the publisher flushes the pending notice. This proves the
+        // first failed attempt did not consume the once-per-channel budget.
+        let (working_publisher, mut events) = RelayEventPublisher::test_pair();
+        contract.install_publisher(working_publisher);
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("recovered publisher should receive the retry")
+            .expect("working publisher should stay open");
+        assert_eq!(event.content, "delivery DEGRADED: first transport failure");
+        assert!(contract
+            .escalated_channels
+            .lock()
+            .map(|channels| channels.contains(&channel_id))
+            .unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn recovery_discards_stale_pending_escalation() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let contract = DeliveryContract::new(keys, None, true);
+
+        // Simulate a full outage: the original send failed and the harness
+        // publisher cannot accept the DEGRADED notice either.
+        let (broken_tx, broken_rx) = mpsc::channel(1);
+        drop(broken_rx);
+        contract.install_publisher(RelayEventPublisher { cmd_tx: broken_tx });
+        contract.report_send_failure(Some(channel_id), "outage before recovery");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if contract
+                    .pending_escalations
+                    .lock()
+                    .map(|pending| pending.contains_key(&channel_id))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("failed escalation should be pending before recovery");
+
+        // A successful real send proves recovery. The stale notice must not
+        // be replayed by the next retry/presence tick.
+        contract.mark_healthy();
+        let (working_publisher, mut events) = RelayEventPublisher::test_pair();
+        contract.install_publisher(working_publisher);
+        contract.flush_pending_escalations();
+
+        assert_eq!(contract.presence_status(), "online");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err()
+        );
+        assert!(!contract
+            .pending_escalations
+            .lock()
+            .map(|pending| pending.contains_key(&channel_id))
+            .unwrap_or(true));
+    }
+
+    #[test]
+    fn late_failed_escalation_after_recovery_is_discarded() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let contract = DeliveryContract::new(keys, None, true);
+
+        contract.report_send_failure(Some(channel_id), "stale in-flight failure");
+        contract.mark_healthy();
+        contract.escalation_failed(channel_id, "stale in-flight failure".to_string());
+
+        assert_eq!(contract.presence_status(), "online");
+        assert!(contract
+            .pending_escalations
+            .lock()
+            .map(|pending| pending.is_empty())
+            .unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn http_bridge_failure_uses_websocket_fallback() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test HTTP bridge");
+        let address = listener.local_addr().expect("test bridge address");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept test bridge request");
+            socket
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write test bridge rejection");
+        });
+
+        let keys = Keys::generate();
+        let rest_client = RestClient {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{address}"),
+            keys: keys.clone(),
+            auth_tag_json: None,
+        };
+        let channel_id = Uuid::new_v4();
+        let contract = DeliveryContract::new(keys, None, true);
+        contract.install_rest_client(rest_client);
+        let (publisher, mut events) = RelayEventPublisher::test_pair();
+        contract.install_publisher(publisher);
+
+        contract.report_send_failure(Some(channel_id), "bridge rejected");
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("WebSocket fallback should receive the escalation")
+            .expect("test publisher should stay open");
+        assert_eq!(event.content, "delivery DEGRADED: bridge rejected");
+    }
+
+    #[tokio::test]
+    async fn startup_failure_waits_for_harness_publisher() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let contract = DeliveryContract::new(keys, None, true);
+
+        // Pool startup can report before tokio_main connects the relay.
+        contract.report_send_failure(Some(channel_id), "preflight failed before connect");
+        assert!(contract
+            .pending_escalations
+            .lock()
+            .map(|pending| pending.contains_key(&channel_id))
+            .unwrap_or(false));
+
+        let (publisher, mut events) = RelayEventPublisher::test_pair();
+        contract.install_publisher(publisher);
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("queued startup failure should be published after connect")
+            .expect("test publisher should stay open");
+        assert_eq!(
+            event.content,
+            "delivery DEGRADED: preflight failed before connect"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_less_failure_uses_default_channel() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let contract = DeliveryContract::new(keys, None, true);
+        contract.set_default_channel(Some(channel_id));
+        let (publisher, mut events) = RelayEventPublisher::test_pair();
+        contract.install_publisher(publisher);
+
+        contract.report_send_failure(None, "heartbeat preflight failed");
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("heartbeat failure should be escalated")
+            .expect("test publisher should stay open");
+        assert!(event.tags.iter().any(|tag| {
+            tag.as_slice().first().map(String::as_str) == Some("h")
+                && tag.as_slice().get(1).map(String::as_str)
+                    == Some(channel_id.to_string().as_str())
+        }));
+    }
+
+    #[tokio::test]
+    async fn channel_less_startup_failure_waits_for_fallback_channel() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let contract = DeliveryContract::new(keys, None, true);
+
+        contract.report_send_failure(None, "heartbeat failed before discovery");
+        assert!(contract
+            .pending_unrouted_failure
+            .lock()
+            .map(|pending| pending.is_some())
+            .unwrap_or(false));
+
+        let (publisher, mut events) = RelayEventPublisher::test_pair();
+        contract.install_publisher(publisher);
+        contract.set_default_channel(Some(channel_id));
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("channel-less startup failure should flush after discovery")
+            .expect("test publisher should stay open");
+        assert_eq!(
+            event.content,
+            "delivery DEGRADED: heartbeat failed before discovery"
+        );
+    }
+
+    #[test]
+    fn delivery_proof_ttl_covers_hourly_heartbeat() {
+        assert_eq!(delivery_proof_ttl(0), Duration::from_secs(120));
+        assert_eq!(delivery_proof_ttl(3600), Duration::from_secs(3660));
     }
 
     #[test]

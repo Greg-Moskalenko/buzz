@@ -62,6 +62,13 @@ fn is_subcommand(name: &str) -> bool {
 /// Timeout for lightweight helper subcommands (spawn + initialize + model/method probes).
 const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Process-local handoff for respawn tasks. The relay is connected after the
+/// eager ACP pool starts, so the contract is created first and its publisher
+/// slot is filled later; respawns can then recover the same contract without
+/// widening every circuit-breaker function signature.
+static DELIVERY_CONTRACT: std::sync::OnceLock<Arc<relay::DeliveryContract>> =
+    std::sync::OnceLock::new();
+
 /// Timeout for `buzz-acp authenticate`. Browser-based vendor auth can require
 /// human interaction, so it must not share the short probe timeout.
 const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -140,6 +147,29 @@ fn resolve_agent_owner(config: &Config) -> Option<String> {
 
     // Fall back to --agent-owner config.
     config.agent_owner.clone()
+}
+
+/// Preserve the owner-requested global prefix on harness-authored delivery
+/// escalation messages. Normal model-authored messages still receive the
+/// instruction through the configured system prompt.
+fn configured_delivery_message_prefix(config: &Config) -> Option<String> {
+    let prompt = config.system_prompt.as_deref()?.to_ascii_lowercase();
+    if prompt.contains("global message prefix") && prompt.contains("hi sir") {
+        Some("hi sir — ".to_string())
+    } else {
+        None
+    }
+}
+
+/// The managed dev MCP owns the real `buzz messages send` tool. Its startup
+/// probe runs inside the runtime sandbox; unrelated custom MCP servers must not
+/// be treated as if they had passed that contract.
+fn uses_delivery_preflight_mcp(command: &str) -> bool {
+    std::path::Path::new(command)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|stem| stem.eq_ignore_ascii_case("buzz-dev-mcp"))
+        .unwrap_or(false)
 }
 
 /// Cache for the agent's owner pubkey.
@@ -1365,10 +1395,22 @@ async fn tokio_main() -> Result<()> {
         );
     }
 
+    let delivery_contract = Arc::new(relay::DeliveryContract::with_proof_ttl(
+        config.keys.clone(),
+        configured_delivery_message_prefix(&config),
+        uses_delivery_preflight_mcp(&config.mcp_command),
+        relay::delivery_proof_ttl(config.heartbeat_interval_secs),
+    ));
+    let _ = DELIVERY_CONTRACT.set(delivery_contract.clone());
+
     let mut pool = if config.lazy_pool {
         AgentPool::from_slots((0..config.agents).map(|_| None).collect())
     } else {
-        initialize_agent_pool(&PoolStartup::from_config(&config, observer.clone()), None).await?
+        initialize_agent_pool(
+            &PoolStartup::from_config(&config, observer.clone(), delivery_contract.clone()),
+            None,
+        )
+        .await?
     };
     let mut pool_ready = !config.lazy_pool;
     let mut pool_lifecycle: PoolLifecycle<AgentPool> = PoolLifecycle::listening();
@@ -1395,6 +1437,8 @@ async fn tokio_main() -> Result<()> {
         HarnessRelay::connect(&config.relay_url, &config.keys, &pubkey_hex, relay_auth_tag)
             .await
             .map_err(|e| anyhow::anyhow!("relay connect error: {e}"))?;
+    delivery_contract.install_rest_client(relay.rest_client());
+    delivery_contract.install_publisher(relay.event_publisher());
 
     // Tell the relay background task the watermark so it can use
     // `since = watermark - 5s` on the first REQ instead of `since=now`.
@@ -1528,6 +1572,19 @@ async fn tokio_main() -> Result<()> {
     if channel_filters.is_empty() {
         tracing::warn!("no channel subscriptions resolved — agent will sit idle");
     }
+    let fallback_channel = channel_filters
+        .keys()
+        .copied()
+        .find(|channel_id| {
+            channel_info_map
+                .get(channel_id)
+                .is_some_and(|info| info.channel_type == "dm")
+        })
+        .or_else(|| channel_filters.keys().copied().next());
+    delivery_contract.set_default_channel(fallback_channel);
+    if let Some(channel_id) = fallback_channel {
+        tracing::debug!(channel = %channel_id, "delivery fallback channel selected");
+    }
     let mut subscribed_channel_ids = HashSet::with_capacity(channel_filters.len());
     for (channel_id, filter) in &channel_filters {
         if let Err(e) = relay.subscribe_channel(*channel_id, filter.clone()).await {
@@ -1560,8 +1617,9 @@ async fn tokio_main() -> Result<()> {
     // connected. Publishing after channel subscriptions gives desktop callers
     // a durable readiness boundary before they send a startup mention.
     if config.presence_enabled {
-        match publish_presence(&presence_publisher, &presence_keys, "online").await {
-            Ok(_) => tracing::info!("presence set to online"),
+        let status = delivery_contract.presence_status();
+        match publish_presence(&presence_publisher, &presence_keys, status).await {
+            Ok(_) => tracing::info!(status, "initial presence published"),
             Err(e) => tracing::warn!("failed to set initial presence: {e}"),
         }
     }
@@ -1612,6 +1670,7 @@ async fn tokio_main() -> Result<()> {
         memory_enabled: config.memory_enabled,
         harness_name: crate::config::normalize_agent_command_identity(&config.agent_command),
         relay_url: config.relay_url.clone(),
+        delivery_contract: delivery_contract.clone(),
     });
 
     if !config.memory_enabled {
@@ -1791,7 +1850,8 @@ async fn tokio_main() -> Result<()> {
                     "waking",
                     None,
                 );
-                let startup = PoolStartup::from_config(&config, observer.clone());
+                let startup =
+                    PoolStartup::from_config(&config, observer.clone(), delivery_contract.clone());
                 let wake_tx = wake_tx.clone();
                 let wake_shutdown = shutdown_rx.clone();
                 wake_tasks.spawn(async move {
@@ -2398,14 +2458,20 @@ async fn tokio_main() -> Result<()> {
                     }
                 } => {
                     let _ = result_rx;
+                    // Retry any degraded notice whose first transport attempt
+                    // failed. This is independent of the model's next turn,
+                    // so a quiet heartbeat agent cannot leave the owner with
+                    // only a local log line.
+                    delivery_contract.flush_pending_escalations();
                     // Abort previous heartbeat if still in flight (prevents race on shutdown).
                     if let Some(h) = presence_task.take() {
                         h.abort();
                     }
                     let pp = presence_publisher.clone();
                     let pk = presence_keys.clone();
+                    let status = delivery_contract.presence_status();
                     presence_task = Some(tokio::spawn(async move {
-                        if let Err(e) = publish_presence(&pp, &pk, "online").await {
+                        if let Err(e) = publish_presence(&pp, &pk, status).await {
                             tracing::warn!("presence heartbeat failed: {e}");
                         }
                     }));
@@ -3860,10 +3926,15 @@ struct PoolStartup {
     has_generated_codex_config: bool,
     model: Option<String>,
     observer: Option<observer::ObserverHandle>,
+    delivery_contract: Arc<relay::DeliveryContract>,
 }
 
 impl PoolStartup {
-    fn from_config(config: &Config, observer: Option<observer::ObserverHandle>) -> Self {
+    fn from_config(
+        config: &Config,
+        observer: Option<observer::ObserverHandle>,
+        delivery_contract: Arc<relay::DeliveryContract>,
+    ) -> Self {
         Self {
             agents: config.agents,
             command: config.agent_command.clone(),
@@ -3872,6 +3943,7 @@ impl PoolStartup {
             has_generated_codex_config: config.has_generated_codex_config,
             model: config.model.clone(),
             observer,
+            delivery_contract,
         }
     }
 }
@@ -3894,6 +3966,7 @@ async fn initialize_agent_pool(
         match spawn_result {
             Ok(mut acp) => {
                 acp.set_observer(startup.observer.clone(), i);
+                acp.set_delivery_contract(startup.delivery_contract.clone());
                 let initialize = tokio::time::timeout(Duration::from_secs(60), acp.initialize());
                 let initialize_result = match shutdown.as_mut() {
                     Some(shutdown) => tokio::select! {
@@ -3996,6 +4069,9 @@ async fn spawn_and_init(
         .await
         .map_err(|e| anyhow::anyhow!("failed to spawn agent: {e}"))?;
     acp.set_observer(observer, agent_index);
+    if let Some(delivery_contract) = DELIVERY_CONTRACT.get() {
+        acp.set_delivery_contract(delivery_contract.clone());
+    }
 
     match acp.initialize().await {
         Ok(init_result) => {
@@ -4307,6 +4383,12 @@ fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
                         .expect("secret key bech32 encoding should never fail"),
                 },
             ];
+            if uses_delivery_preflight_mcp(&config.mcp_command) {
+                env.push(EnvVar {
+                    name: "BUZZ_DELIVERY_PREFLIGHT".into(),
+                    value: "1".into(),
+                });
+            }
             // Forward BUZZ_AUTH_TAG (NIP-OA owner attestation credential)
             // so the MCP server can attach it to every signed event.
             if let Ok(auth_tag) = std::env::var("BUZZ_AUTH_TAG") {
@@ -5156,6 +5238,21 @@ mod build_mcp_servers_tests {
         assert!(
             names.contains(&"BUZZ_PRIVATE_KEY"),
             "missing BUZZ_PRIVATE_KEY; got {names:?}"
+        );
+    }
+
+    #[test]
+    fn session_new_dev_mcp_enables_delivery_preflight() {
+        let mut config = test_config();
+        config.mcp_command = "/opt/buzz-dev-mcp".into();
+        let servers = build_mcp_servers(&config);
+        assert_eq!(
+            servers[0]
+                .env
+                .iter()
+                .find(|entry| entry.name == "BUZZ_DELIVERY_PREFLIGHT")
+                .map(|entry| entry.value.as_str()),
+            Some("1")
         );
     }
 
