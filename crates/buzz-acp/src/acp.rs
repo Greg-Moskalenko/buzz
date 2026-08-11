@@ -513,6 +513,11 @@ impl AcpClient {
             cmd.env("CODEX_CONFIG", merged);
         }
 
+        // Heartbeat preflight policy belongs to the harness/supervisor, never
+        // the model subprocess. Also remove every credential key the owner
+        // explicitly allowed into the preflight's otherwise-empty environment.
+        crate::heartbeat_preflight::scrub_agent_subprocess_env(&mut cmd);
+
         // Spawn the agent in its own process group so SIGKILL doesn't propagate
         // to the harness's own process group on Unix.
         // tokio::process::Command::process_group is a stable tokio API (no extra imports needed).

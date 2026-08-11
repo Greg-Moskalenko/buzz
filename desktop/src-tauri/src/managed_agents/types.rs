@@ -1,6 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, process::Child};
 
+mod heartbeat_preflight;
+pub use heartbeat_preflight::HeartbeatPreflightDesignation;
+pub(crate) use heartbeat_preflight::{
+    apply_heartbeat_preflight_update, validate_heartbeat_preflight_configuration,
+};
+mod relay_mesh;
+pub use relay_mesh::RelayMeshConfig;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BackendKind {
@@ -153,6 +161,7 @@ impl AgentDefinition {
             definition_respond_to_allowlist: self.respond_to_allowlist,
             definition_parallelism: self.parallelism,
             relay_mesh: None,
+            heartbeat_preflight: None,
         }
     }
 }
@@ -438,24 +447,12 @@ pub struct ManagedAgentRecord {
     /// deserialize as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_mesh: Option<RelayMeshConfig>,
-}
-
-/// Typed relay-mesh configuration carried on a [`ManagedAgentRecord`].
-///
-/// Feature-independent on purpose: the field is always present in the record
-/// schema so saved agents round-trip identically whether or not the `mesh-llm`
-/// feature is compiled in.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RelayMeshConfig {
-    /// The served model id this agent routes to (e.g. "Qwen3").
-    ///
-    /// `alias` because this struct crosses two boundaries with different
-    /// casing conventions: the TS create request sends camelCase
-    /// (`relayMesh: { modelRef }` — `rename_all` on the request does not
-    /// recurse into nested structs), while persisted records use snake_case.
-    /// Serialization stays `model_ref` so saved records are stable.
-    #[serde(alias = "modelRef")]
-    pub model_ref: String,
+    /// Owner-authoritative heartbeat-preflight designation. Presence is the
+    /// durable must-check latch; the policy itself is re-read and re-hashed by
+    /// the harness before every heartbeat. Missing fields on legacy records
+    /// deserialize as `None` and preserve their existing ungated behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_preflight: Option<HeartbeatPreflightDesignation>,
 }
 
 #[derive(Debug)]
@@ -482,6 +479,7 @@ pub struct ManagedAgentProcess {
     pub adapter_availability: Option<AcpAvailabilityStatus>,
     /// Unpredictable identity shared only with this harness generation.
     pub start_nonce: String,
+    pub heartbeat_harness: Option<super::HeartbeatHarnessStamp>,
     /// Win32 Job Object owning the harness + its entire process tree. Closing
     /// the handle (via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) kills the whole
     /// tree — the Windows mirror of the Unix process-group teardown. `None`
@@ -566,6 +564,7 @@ pub struct ManagedAgentSummary {
     pub log_path: String,
     pub respond_to: RespondTo,
     pub respond_to_allowlist: Vec<String>,
+    pub heartbeat_preflight: Option<HeartbeatPreflightDesignation>,
 }
 
 #[derive(Debug, Serialize)]

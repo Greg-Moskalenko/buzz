@@ -1,8 +1,8 @@
 import {
   fromRawManagedAgent,
-  invokeTauri,
   type RawManagedAgent,
-} from "@/shared/api/tauri";
+} from "@/shared/api/managedAgentDto";
+import { invokeTauri } from "@/shared/api/tauri";
 import type {
   ManagedAgent,
   ManagedAgentRuntimeStatus,

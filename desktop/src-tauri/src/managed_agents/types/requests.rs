@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::{
     default_start_on_app_launch, validate_respond_to_allowlist, AgentDefinition, BackendKind,
-    CatalogSource, RelayMeshConfig, RespondTo,
+    CatalogSource, HeartbeatPreflightDesignation, RelayMeshConfig, RespondTo,
 };
 
 /// The NIP-AP behavioral group as one grouped request field.
@@ -188,6 +188,10 @@ pub struct CreateManagedAgentRequest {
     pub respond_to_allowlist: Vec<String>,
     #[serde(default)]
     pub relay_mesh: Option<RelayMeshConfig>,
+    /// Presence designates this managed agent as must-preflight. The path and
+    /// digest are owner-controlled, not part of the agent environment map.
+    #[serde(default)]
+    pub heartbeat_preflight: Option<HeartbeatPreflightDesignation>,
 }
 
 /// Patch request for updating a managed agent's mutable fields.
@@ -253,6 +257,10 @@ pub struct UpdateManagedAgentRequest {
     /// normalized server-side).
     #[serde(default)]
     pub respond_to_allowlist: Option<Vec<String>>,
+    /// Absent = don't touch. null = owner explicitly removes designation.
+    /// Object = atomically replace the durable policy authority.
+    #[serde(default, deserialize_with = "crate::util::double_option")]
+    pub heartbeat_preflight: Option<Option<HeartbeatPreflightDesignation>>,
 }
 
 #[cfg(test)]

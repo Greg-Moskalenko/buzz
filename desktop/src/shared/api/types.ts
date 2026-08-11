@@ -279,30 +279,20 @@ export type RelayAgent = {
   respondToAllowlist: string[];
 };
 
-export type ManagedAgentRuntimeLifecycle =
-  | "starting"
-  | "listening"
-  | "waking"
-  | "ready"
-  | "failed"
-  | "stopped";
-
-export type ManagedAgentRuntimeStatus = {
-  pubkey: string;
-  /** Exact submitted descriptor, present only on startup reconcile results. */
-  requestedRelayUrl?: string;
-  /** Canonical, backend-owned pair identity component. Do not normalize in TS. */
-  relayUrl: string;
-  localSetup: boolean;
-  lifecycle: ManagedAgentRuntimeLifecycle;
-  pid: number | null;
-  error: string | null;
-  logPath: string | null;
-};
+export type {
+  ManagedAgentRuntimeLifecycle,
+  ManagedAgentRuntimeStatus,
+} from "./managedAgentRuntimeTypes";
 
 export type ManagedAgentBackend =
   | { type: "local" }
   | { type: "provider"; id: string; config: Record<string, unknown> };
+
+export type HeartbeatPreflightDesignation = {
+  policyFile: string;
+  policySha256: string;
+  heartbeatIntervalSeconds: number;
+};
 
 import type { RestartDiffEntry } from "./restartDiff";
 export type { JsonValue, RestartChange, RestartDiffEntry } from "./restartDiff";
@@ -384,6 +374,8 @@ export type ManagedAgent = {
    * `"allowlist"`. Preserved across mode toggles.
    */
   respondToAllowlist: string[];
+  /** Present only when the owner has durably designated this agent must-check. */
+  heartbeatPreflight?: HeartbeatPreflightDesignation | null;
 };
 
 /** Inbound author gate mode. Mirrors buzz-acp's --respond-to CLI flag. */
@@ -443,6 +435,7 @@ export type CreateManagedAgentInput = {
    */
   respondToAllowlist?: string[];
   relayMesh?: RelayMeshConfig;
+  heartbeatPreflight?: HeartbeatPreflightDesignation;
 };
 
 export type CreateManagedAgentResponse = {
@@ -706,6 +699,8 @@ export type UpdateManagedAgentInput = {
    * (validated & normalized server-side).
    */
   respondToAllowlist?: string[];
+  /** Absent = unchanged; null = explicit owner removal. */
+  heartbeatPreflight?: HeartbeatPreflightDesignation | null;
 };
 export type AgentPersona = {
   id: string;

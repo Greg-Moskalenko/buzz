@@ -4,10 +4,37 @@ include!("src/commands/reconnect_hook_config.rs");
 // Same source of truth the runtime filters with, so a baked build env cannot
 // carry a reserved key the runtime believes it already rejected.
 include!("src/managed_agents/reserved_env_keys.rs");
+include!("src/managed_agents/binary_identity.rs");
 
 use base64::Engine as _;
 
+fn embed_bundled_buzz_acp_digest() {
+    let Ok(target) = std::env::var("TARGET") else {
+        println!("cargo:warning=TARGET unavailable; designated heartbeat agents will fail closed");
+        return;
+    };
+    let suffix = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let path = std::path::PathBuf::from("binaries").join(format!("buzz-acp-{target}{suffix}"));
+    println!("cargo:rerun-if-changed={}", path.display());
+    match std::fs::read(&path) {
+        Ok(bytes) => println!(
+            "cargo:rustc-env=BUZZ_DESKTOP_BUNDLED_BUZZ_ACP_SHA256={}",
+            executable_identity_sha256(&bytes)
+                .unwrap_or_else(|error| panic!("cannot identify bundled buzz-acp: {error}"))
+        ),
+        Err(error) => println!(
+            "cargo:warning=cannot pin bundled buzz-acp at {} ({error}); designated heartbeat agents will fail closed",
+            path.display()
+        ),
+    }
+}
+
 fn main() {
+    embed_bundled_buzz_acp_digest();
     println!("cargo:rerun-if-env-changed=BUZZ_RELAY_URL");
     println!("cargo:rerun-if-env-changed=BUZZ_RELAY_HTTP");
     println!("cargo:rerun-if-env-changed=BUZZ_UPDATER_PUBLIC_KEY");

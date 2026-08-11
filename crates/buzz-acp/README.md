@@ -125,9 +125,51 @@ All configuration is via environment variables (or CLI flags — every env var h
 |------|---------|---------|-------------|
 | `--agents` | `BUZZ_ACP_AGENTS` | `1` | Number of agent subprocesses (1–32). |
 | `--lazy-pool` | `BUZZ_ACP_LAZY_POOL` | `false` | Connect, subscribe, and queue accepted work before starting ACP/LLM subprocesses. The first accepted event wakes one pool initialization task; failures retry with bounded exponential backoff while work remains. |
-| `--heartbeat-interval` | `BUZZ_ACP_HEARTBEAT_INTERVAL` | `0` | Seconds between heartbeat prompts. `0` = disabled. Must be `0` or ≥10 when enabled. |
+| `--heartbeat-interval` | `BUZZ_ACP_HEARTBEAT_INTERVAL` | `0` | Seconds between heartbeat prompts. `0` = disabled. Must be `0` or 10–86400 when enabled; a durably designated agent requires the exact positive cadence pinned in both its Desktop designation and policy. |
 | `--heartbeat-prompt` | `BUZZ_ACP_HEARTBEAT_PROMPT` | (built-in) | Custom heartbeat prompt text. Conflicts with `--heartbeat-prompt-file`. |
 | `--heartbeat-prompt-file` | `BUZZ_ACP_HEARTBEAT_PROMPT_FILE` | — | Read heartbeat prompt from a file. Conflicts with `--heartbeat-prompt`. |
+| `--heartbeat-preflight-config` | `BUZZ_ACP_HEARTBEAT_PREFLIGHT_CONFIG` | — | Legacy inline owner config for unprotected agents. Managed must-check agents use the durable policy-file settings below. |
+| `--heartbeat-preflight-required` | `BUZZ_ACP_HEARTBEAT_PREFLIGHT_REQUIRED` | `false` | Durable managed-agent latch. When true, missing or invalid policy-file settings fail startup instead of falling back to an ordinary heartbeat. |
+| `--heartbeat-preflight-policy-file` | `BUZZ_ACP_HEARTBEAT_PREFLIGHT_POLICY_FILE` | — | Absolute owner-policy file re-opened before every heartbeat. Required with the latch. |
+| `--heartbeat-preflight-policy-sha256` | `BUZZ_ACP_HEARTBEAT_PREFLIGHT_POLICY_SHA256` | — | Exact lowercase SHA-256 pin for the durable policy file. Required with the latch. |
+
+The harness mints each heartbeat's turn UUID and uses it as the preflight
+invocation and receipt-acceptance context. Every checked source must match the
+owner-pinned `{source, account, scope, policy_id}` tuple and return a
+`witness_run_id`, `receipt_digest`, and `acceptance_context` equal to that exact
+invocation. Checked timestamps older than the invocation request are rejected.
+The required policy's `heartbeat_interval_seconds` must exactly match the
+Desktop-owned designation; missing, zero, out-of-range, or mismatched cadence
+fails before an ACP/model process can be used.
+
+Desktop also binds a designated agent to the bundled harness itself. The build
+embeds a stable executable-code digest (excluding only the replaceable platform
+signature payload), and every spawn or reuse rechecks a non-symlink path, that
+digest, and the exact versioned `heartbeat-preflight-capability` response. The
+verified digest/protocol is stamped into the in-memory process and durable
+runtime receipt. An old, substituted, or previously unstamped harness is not
+reused.
+
+The executable boundary is intentionally narrow: Buzz verifies the pinned
+executable, policy, result shape, scope, freshness, and invocation binding, but
+does not treat those JSON fields as a signature. The pinned gateway must call
+the accountability-ledger source witness and durably claim the signed receipt
+in its atomic `AcceptanceStore` under the supplied invocation ID before it
+emits a checked result. Missing, blocked, stale, replayed, or unaccepted proof
+must exit nonzero or return a blocked outcome. A helper that merely echoes the
+request does not satisfy this contract.
+
+The policy path and forwarded gateway IPC capability must live outside the
+agent's writable sandbox. File-mode and digest checks reject ordinary
+replacement, but same-user filesystem access is not a credential boundary;
+deployment is responsible for preventing the model/tool process from writing
+the policy or reaching gateway signing/acceptance storage directly.
+
+This gate covers native scheduled heartbeat prompts only. Ordinary channel
+mentions/messages follow the normal inbound-author and ACP paths and must not
+be described as source-preflight-gated. The source-witness `AcceptanceStore`
+remains an external trusted component: Buzz requires its scope-bound attested
+output but does not replace it with a locally self-asserted acceptance record.
 
 ### Inbound Author Gate
 

@@ -310,19 +310,24 @@ pub async fn restore_managed_agents_on_launch(
                                 // tracked a live child for this exact pair during
                                 // the Phase A window, leave it alone. Mirrors the
                                 // live-child guard in `start_pair`.
-                                let already_live = app
+                                let reuse = app
                                     .state::<AppState>()
                                     .managed_agent_processes
                                     .lock()
-                                    .ok()
+                                    .map_err(|error| error.to_string())
                                     .and_then(|mut runtimes| {
-                                        runtimes.get_mut(&key).map(|runtime| {
-                                            runtime.child.try_wait().ok().flatten().is_none()
-                                        })
-                                    })
-                                    .unwrap_or(false);
-                                if already_live {
+                                        let mut record_for_stop = record.clone();
+                                        super::reuse_if_verified(
+                                            app,
+                                            &mut record_for_stop,
+                                            &mut runtimes,
+                                            &key,
+                                        )
+                                    });
+                                if matches!(reuse, Ok(true)) {
                                     SpawnOutcome::Skipped
+                                } else if let Err(error) = reuse {
+                                    SpawnOutcome::Failed(error)
                                 } else {
                                     match super::terminate_untracked_pair_runtime(app, &key)
                                         .and_then(|()| {
@@ -390,6 +395,7 @@ pub async fn restore_managed_agents_on_launch(
                     pid: process.child.id(),
                     desktop_instance_id: super::current_instance_id(app),
                     started_at: now.clone(),
+                    heartbeat_harness: process.heartbeat_harness.clone(),
                 };
                 if let Err(error) = super::write_agent_runtime_receipt(app, &receipt) {
                     let _ = super::terminate_process(process.child.id());

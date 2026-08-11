@@ -1,4 +1,5 @@
 use crate::managed_agents::types::{ManagedAgentRecord, RespondTo};
+use crate::managed_agents::{ManagedAgentRuntimeKey, ManagedAgentRuntimeReceipt};
 
 pub(super) const EXPECTED_ACCESS_ENV: &str = "BUZZ_TEST_EXPECTED_AGENT_ACCESS_OWNER_ONLY";
 
@@ -26,6 +27,16 @@ pub(super) fn expected_mode(oss_mode: &'static str) -> &'static str {
         "owner-only"
     } else {
         oss_mode
+    }
+}
+
+pub(super) fn receipt_fixture(key: ManagedAgentRuntimeKey) -> ManagedAgentRuntimeReceipt {
+    ManagedAgentRuntimeReceipt {
+        key,
+        pid: std::process::id(),
+        desktop_instance_id: "test-instance".into(),
+        started_at: "now".into(),
+        heartbeat_harness: None,
     }
 }
 
@@ -89,5 +100,6 @@ pub(super) fn fixture(
         definition_respond_to_allowlist: Vec::new(),
         definition_parallelism: None,
         relay_mesh: None,
+        heartbeat_preflight: None,
     }
 }

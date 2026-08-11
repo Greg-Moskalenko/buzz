@@ -9,10 +9,9 @@ use crate::{
         load_teams, managed_agent_avatar_url, normalize_agent_args, provider_deploy,
         resolve_provider_binary, save_managed_agents, start_managed_agent_process,
         stop_managed_agent_process, stop_managed_agent_workspace_pair,
-        sync_managed_agent_processes, try_regenerate_nest, validate_provider_config, BackendKind,
-        CreateManagedAgentRequest, CreateManagedAgentResponse, ManagedAgentRecord,
-        ManagedAgentSummary, RelayMeshConfig, DEFAULT_ACP_COMMAND, DEFAULT_AGENT_PARALLELISM,
-        DEFAULT_AGENT_TURN_TIMEOUT_SECONDS,
+        sync_managed_agent_processes, try_regenerate_nest, BackendKind, CreateManagedAgentRequest,
+        CreateManagedAgentResponse, ManagedAgentRecord, ManagedAgentSummary, RelayMeshConfig,
+        DEFAULT_ACP_COMMAND, DEFAULT_AGENT_PARALLELISM, DEFAULT_AGENT_TURN_TIMEOUT_SECONDS,
     },
     relay::{relay_ws_url_with_override, sync_managed_agent_profile},
     util::now_iso,
@@ -199,27 +198,6 @@ pub(super) fn archive_managed_agent_pending(app: &AppHandle, state: &AppState, a
     if let Err(e) = result {
         eprintln!("buzz-desktop: agent-archive: {e}");
     }
-}
-
-fn normalize_relay_mesh(
-    config: Option<&RelayMeshConfig>,
-    backend: &BackendKind,
-) -> Result<Option<RelayMeshConfig>, String> {
-    let Some(config) = config else {
-        return Ok(None);
-    };
-
-    let model_ref = config.model_ref.trim();
-    if model_ref.is_empty() {
-        return Err("Buzz shared compute model is required".to_string());
-    }
-    if backend != &BackendKind::Local {
-        return Err("Buzz shared compute agents must use the local backend".to_string());
-    }
-
-    Ok(Some(RelayMeshConfig {
-        model_ref: model_ref.to_string(),
-    }))
 }
 
 fn trim_to_optional_string(value: &str) -> Option<String> {
@@ -653,13 +631,8 @@ pub async fn create_managed_agent(
     };
 
     // ── Pre-Phase 2: validate provider config BEFORE any side effects ────────
-    if let BackendKind::Provider { ref config, ref id } = input.backend {
-        validate_provider_config(config)?;
-        // Validate via discovered candidates — not raw resolve_command.
-        resolve_provider_binary(id)?;
-    }
-
-    let relay_mesh = normalize_relay_mesh(input.relay_mesh.as_ref(), &input.backend)?;
+    // This also validates the identity-bound must-preflight designation.
+    let relay_mesh = validate_create_configuration(&input, &pubkey)?;
 
     // ── Phase 2: compute NIP-OA auth tag (sync) ──────────────────────────────
     // Agents authenticate via the auth tag in their kind:0 profile event.
@@ -913,6 +886,7 @@ pub async fn create_managed_agent(
             } else {
                 relay_mesh.clone()
             },
+            heartbeat_preflight: input.heartbeat_preflight.clone(),
         };
 
         records.push(record);
@@ -1355,6 +1329,12 @@ pub async fn delete_managed_agent(
 // 2. Harness sees it, exits gracefully, sets presence to "offline"
 // 3. Desktop's existing presence polling sees "offline" — UI updates automatically
 // No backend Tauri command needed. Presence IS the status.
+#[path = "agents/create_validation.rs"]
+mod create_validation;
+#[cfg(test)]
+use create_validation::normalize_relay_mesh;
+use create_validation::validate_create_configuration;
+
 #[path = "agents_deploy.rs"]
 mod deploy;
 pub(super) mod provider_access;

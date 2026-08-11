@@ -744,6 +744,7 @@ fn summary_fixture(
         log_path: String::new(),
         respond_to: RespondTo::OwnerOnly,
         respond_to_allowlist: Vec::new(),
+        heartbeat_preflight: None,
     }
 }
 
@@ -783,4 +784,57 @@ fn summary_with_drift_serializes_restart_diff_entries() {
             "change": { "kind": "value", "before": "gpt-5", "after": "claude-4" },
         }]))
     );
+}
+
+#[test]
+fn legacy_agent_record_without_preflight_designation_stays_unprotected() {
+    let mut wire = serde_json::to_value(sample_agent_record()).expect("record serializes");
+    wire.as_object_mut()
+        .expect("record is an object")
+        .remove("heartbeat_preflight");
+    let restored: super::ManagedAgentRecord =
+        serde_json::from_value(wire).expect("legacy record deserializes");
+    assert!(restored.heartbeat_preflight.is_none());
+}
+
+#[test]
+fn heartbeat_preflight_designation_pins_digest_and_agent_target() {
+    use sha2::{Digest, Sha256};
+
+    let directory = std::env::temp_dir().join(format!(
+        "buzz-managed-agent-preflight-policy-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&directory).expect("create policy directory");
+    let policy_file = directory.join("policy.json");
+    let pubkey = "a".repeat(64);
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "target_agent_pubkey": pubkey,
+        "heartbeat_interval_seconds": 3600,
+    }))
+    .expect("serialize policy");
+    std::fs::write(&policy_file, &bytes).expect("write policy");
+    let designation = super::HeartbeatPreflightDesignation {
+        policy_file,
+        policy_sha256: hex::encode(Sha256::digest(&bytes)),
+        heartbeat_interval_seconds: 3_600,
+    };
+
+    designation
+        .validate_for_agent(&"a".repeat(64))
+        .expect("exact owner pin and target validate");
+    assert!(designation.validate_for_agent(&"b".repeat(64)).is_err());
+    let mut wrong_digest = designation.clone();
+    wrong_digest.policy_sha256 = "b".repeat(64);
+    assert!(wrong_digest.validate_for_agent(&"a".repeat(64)).is_err());
+    std::fs::remove_dir_all(directory).expect("remove policy directory");
+}
+
+#[test]
+fn designated_record_cannot_omit_owner_cadence() {
+    let value = serde_json::json!({
+        "policy_file": "/owner/policy.json",
+        "policy_sha256": "a".repeat(64),
+    });
+    assert!(serde_json::from_value::<super::HeartbeatPreflightDesignation>(value).is_err());
 }

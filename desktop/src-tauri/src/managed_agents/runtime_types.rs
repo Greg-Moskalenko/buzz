@@ -3,6 +3,14 @@ use sha2::{Digest as _, Sha256};
 
 use super::ManagedAgentProcess;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatHarnessStamp {
+    pub binary_sha256: String,
+    pub protocol_version: u32,
+    pub build_capability: String,
+}
+
 /// Canonical identity of one managed-agent harness on one relay.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
@@ -117,4 +125,6 @@ pub struct ManagedAgentRuntimeReceipt {
     pub pid: u32,
     pub desktop_instance_id: String,
     pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_harness: Option<HeartbeatHarnessStamp>,
 }

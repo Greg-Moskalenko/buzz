@@ -4,6 +4,8 @@ mod acp;
 mod config;
 mod engram_fetch;
 mod filter;
+mod heartbeat_capability;
+mod heartbeat_preflight;
 mod observer;
 mod pool;
 mod pool_lifecycle;
@@ -1513,6 +1515,9 @@ mod inactivity_tests {
 }
 
 pub fn run() -> Result<()> {
+    if heartbeat_capability::emit_if_requested()? {
+        return Ok(());
+    }
     config::propagate_legacy_env_vars();
     tokio_main()
 }
@@ -1827,6 +1832,7 @@ async fn tokio_main() -> Result<()> {
             Some(include_str!("base_prompt.md"))
         },
         heartbeat_prompt: config.heartbeat_prompt.clone(),
+        heartbeat_preflight: config.heartbeat_preflight.clone(),
         cwd: std::env::current_dir()
             .unwrap_or_else(|_| std::path::PathBuf::from("/"))
             .to_string_lossy()
@@ -6222,6 +6228,7 @@ mod build_mcp_servers_tests {
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
             heartbeat_prompt: None,
+            heartbeat_preflight: None,
             system_prompt: None,
             team_instructions: None,
             initial_message: None,
@@ -6444,6 +6451,7 @@ mod error_outcome_emission_tests {
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
             heartbeat_prompt: None,
+            heartbeat_preflight: None,
             system_prompt: None,
             team_instructions: None,
             initial_message: None,
