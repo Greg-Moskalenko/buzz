@@ -14,6 +14,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::filter::SubscriptionRule;
+use crate::source_attestation::SourceQueryPolicy;
 
 /// Default idle timeout (seconds) when neither `--idle-timeout` nor the
 /// deprecated `--turn-timeout` is set.
@@ -318,6 +319,11 @@ pub struct CliArgs {
     )]
     pub heartbeat_prompt_file: Option<PathBuf>,
 
+    /// Strict harness-owned JSON policy for heartbeat source queries.
+    /// When unset, heartbeat behavior is unchanged.
+    #[arg(long, env = "BUZZ_ACP_HEARTBEAT_SOURCE_POLICY", hide_env_values = true)]
+    pub heartbeat_source_policy: Option<String>,
+
     #[arg(long, env = "BUZZ_ACP_INITIAL_MESSAGE")]
     pub initial_message: Option<String>,
 
@@ -509,6 +515,8 @@ pub struct Config {
     /// crash-backstop signal.
     pub turn_liveness_secs: u64,
     pub heartbeat_prompt: Option<String>,
+    /// Validated source-query policy applied only to heartbeat turns.
+    pub heartbeat_source_policy: Option<SourceQueryPolicy>,
     pub system_prompt: Option<String>,
     /// Team-owned instructions layered separately from the agent system prompt.
     pub team_instructions: Option<String>,
@@ -876,6 +884,13 @@ impl Config {
             None
         };
 
+        let heartbeat_source_policy = args
+            .heartbeat_source_policy
+            .as_deref()
+            .map(SourceQueryPolicy::from_json)
+            .transpose()
+            .map_err(|error| ConfigError::ConfigFile(error.to_string()))?;
+
         let base_prompt_content = if args.no_base_prompt {
             None
         } else if let Some(ref path) = args.base_prompt_file {
@@ -1072,6 +1087,7 @@ impl Config {
             heartbeat_interval_secs: heartbeat_interval,
             turn_liveness_secs,
             heartbeat_prompt,
+            heartbeat_source_policy,
             system_prompt,
             team_instructions: args
                 .team_instructions
@@ -1451,6 +1467,7 @@ mod tests {
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
             heartbeat_prompt: None,
+            heartbeat_source_policy: None,
             system_prompt: None,
             team_instructions: None,
             initial_message: None,
@@ -2741,6 +2758,34 @@ channels = "ALL"
     // A minimal valid private key for test use (secp256k1 scalar = 1).
     const TEST_PRIVATE_KEY: &str =
         "0000000000000000000000000000000000000000000000000000000000000001";
+
+    #[test]
+    fn heartbeat_source_policy_full_path_loads_strict_json() {
+        let args = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--heartbeat-source-policy",
+            r#"{"version":1,"sources":[{"state":"not-configured","name":"drive"}]}"#,
+        ])
+        .expect("clap should parse policy JSON");
+        let config = Config::from_args(args).expect("valid policy should load");
+        assert!(config.heartbeat_source_policy.is_some());
+    }
+
+    #[test]
+    fn heartbeat_source_policy_full_path_rejects_invalid_json() {
+        let args = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--heartbeat-source-policy",
+            r#"{"version":1,"sources":[],"unexpected":true}"#,
+        ])
+        .expect("clap should accept opaque policy text");
+        let error = Config::from_args(args).unwrap_err().to_string();
+        assert!(error.contains("source query policy"));
+    }
 
     #[test]
     fn allowed_respond_to_full_path_rejects_disallowed_mode() {

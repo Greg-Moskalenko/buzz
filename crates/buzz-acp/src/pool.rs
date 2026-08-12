@@ -568,6 +568,8 @@ pub struct PromptContext {
     pub session_title: Option<String>,
     pub team_instructions: Option<String>,
     pub heartbeat_prompt: Option<String>,
+    /// Harness-owned source-query evidence policy for heartbeat turns only.
+    pub heartbeat_source_policy: Option<crate::source_attestation::SourceQueryPolicy>,
     /// Base prompt content, or `None` if `--no-base-prompt` was passed.
     ///
     /// `'static` because `PromptContext` is `Arc`-shared across async tasks.
@@ -2119,6 +2121,29 @@ pub async fn run_prompt_task(
         prompt_label(&source)
     );
 
+    let heartbeat_attestation_enabled =
+        matches!(&source, PromptSource::Heartbeat) && ctx.heartbeat_source_policy.is_some();
+    if let Some(policy) = ctx
+        .heartbeat_source_policy
+        .as_ref()
+        .filter(|_| matches!(&source, PromptSource::Heartbeat))
+    {
+        if let Err(error) = agent
+            .acp
+            .begin_source_attestation_turn(&turn_id, policy.clone())
+        {
+            send_prompt_result(
+                &result_tx,
+                &turn_id,
+                agent,
+                source,
+                PromptOutcome::Error(error),
+                requeue_batch_if_queue(&ctx, batch),
+            );
+            return;
+        }
+    }
+
     // When control_rx is Some (channel tasks), wrap the prompt in select! so
     // the main loop can cancel, interrupt, or rotate it. Heartbeats
     // (control_rx=None) take the simple await path — they are not controllable.
@@ -2292,6 +2317,29 @@ pub async fn run_prompt_task(
                 }
             }
         }
+    };
+
+    let prompt_result = if heartbeat_attestation_enabled {
+        match prompt_result {
+            Ok(stop_reason) => match agent.acp.finish_source_attestation_turn() {
+                Ok(evaluation) => {
+                    tracing::info!(
+                        target: "pool::source_attestation",
+                        run_id = %evaluation.run_id,
+                        sources = evaluation.checks.len(),
+                        "heartbeat source evidence accepted"
+                    );
+                    Ok(stop_reason)
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => {
+                agent.acp.abandon_source_attestation_turn();
+                Err(error)
+            }
+        }
+    } else {
+        prompt_result
     };
 
     match prompt_result {
@@ -7437,6 +7485,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             session_title: None,
             team_instructions: None,
             heartbeat_prompt: None,
+            heartbeat_source_policy: None,
             base_prompt: None,
             cwd: ".".to_string(),
             rest_client: RestClient {

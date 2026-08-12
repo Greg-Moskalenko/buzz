@@ -14,6 +14,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 
 use crate::observer::{ObserverContext, ObserverHandle};
+use crate::source_attestation::{PolicyEvaluation, SourceAttestationCollector, SourceQueryPolicy};
 use crate::usage::{TurnUsage, UsageTracker};
 
 /// Maximum allowed size of a single NDJSON line from the agent's stdout.
@@ -103,6 +104,9 @@ pub enum AcpError {
 
     #[error("Protocol error: {0}")]
     Protocol(String),
+
+    #[error("Heartbeat source attestation failed: {0}")]
+    SourceAttestation(String),
 
     #[error("Agent reported error (code {code}): {message}")]
     AgentError { code: i64, message: String },
@@ -211,6 +215,8 @@ pub struct AcpClient {
     /// deltas. Both goose and buzz-agent emit this notification; goose gates
     /// on client capability advertisement, buzz-agent emits unconditionally.
     goose_usage: UsageTracker,
+    /// Harness-owned ACP tool evidence retained across turns for replay defense.
+    source_attestation: SourceAttestationCollector,
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -550,6 +556,7 @@ impl AcpClient {
             steering_supported: false,
             steer_rx: None,
             goose_usage: UsageTracker::default(),
+            source_attestation: SourceAttestationCollector::new(),
         })
     }
 
@@ -584,6 +591,37 @@ impl AcpClient {
                 payload,
             );
         }
+    }
+
+    /// Begin a harness-identified heartbeat attestation turn.
+    pub(crate) fn begin_source_attestation_turn(
+        &mut self,
+        run_id: &str,
+        policy: SourceQueryPolicy,
+    ) -> Result<(), AcpError> {
+        self.source_attestation
+            .reset_turn(run_id, policy)
+            .map_err(|error| AcpError::SourceAttestation(error.to_string()))
+    }
+
+    /// Evaluate the currently active heartbeat source policy.
+    pub(crate) fn finish_source_attestation_turn(&mut self) -> Result<PolicyEvaluation, AcpError> {
+        let evaluation = self
+            .source_attestation
+            .finish_turn()
+            .map_err(|error| AcpError::SourceAttestation(error.to_string()))?;
+        if !evaluation.all_have_terminal_evidence() {
+            return Err(AcpError::SourceAttestation(format!(
+                "missing terminal source evidence for: {}",
+                evaluation.missing_sources().join(", ")
+            )));
+        }
+        Ok(evaluation)
+    }
+
+    /// Abandon a failed heartbeat while preserving replay memory.
+    pub(crate) fn abandon_source_attestation_turn(&mut self) {
+        self.source_attestation.abandon_turn();
     }
 
     /// Send the `initialize` request and return the agent's response result value.
@@ -1736,6 +1774,15 @@ impl AcpClient {
     /// leave it `None` and are steered via `_session/steering` instead, which
     /// needs no run id.
     fn handle_session_update(&mut self, msg: &serde_json::Value) -> bool {
+        if self.source_attestation.has_active_turn() {
+            if let Err(error) = self.source_attestation.ingest(msg) {
+                tracing::warn!(
+                    target: "acp::source_attestation",
+                    error = %error,
+                    "rejecting heartbeat source evidence"
+                );
+            }
+        }
         let update = &msg["params"]["update"];
         let update_type = update
             .get("sessionUpdate")
@@ -4624,5 +4671,220 @@ mod tests {
             msg.contains("sandbox_workspace_write"),
             "error must mention sandbox_workspace_write"
         );
+    }
+
+    fn heartbeat_source_policy(arguments: serde_json::Value) -> SourceQueryPolicy {
+        SourceQueryPolicy::from_json(&format!(
+            r#"{{"version":1,"sources":[{{"state":"required","name":"gmail-primary","server":"gmail","tool":"search","arguments":{arguments},"titles":["mcp.gmail.search"]}}]}}"#
+        ))
+        .expect("valid test policy")
+    }
+
+    fn source_start(
+        id: &str,
+        title: &str,
+        server: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "method": "session/update",
+            "params": {"update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "title": title,
+                "rawInput": {"server": server, "tool": tool, "arguments": arguments}
+            }}
+        })
+    }
+
+    fn source_terminal(
+        id: &str,
+        status: &str,
+        arguments: serde_json::Value,
+        output: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "method": "session/update",
+            "params": {"update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": id,
+                "status": status,
+                "rawInput": {"server": "gmail", "tool": "search", "arguments": arguments},
+                "rawOutput": output
+            }}
+        })
+    }
+
+    #[tokio::test]
+    async fn heartbeat_source_gate_rejects_no_calls() {
+        let mut client = spawn_inert_client().await;
+        client
+            .begin_source_attestation_turn(
+                "run-no-calls",
+                heartbeat_source_policy(serde_json::json!({"query": "fresh"})),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.finish_source_attestation_turn(),
+            Err(AcpError::SourceAttestation(message)) if message.contains("gmail-primary")
+        ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_source_gate_accepts_completed_zero_results() {
+        let args = serde_json::json!({"query": "fresh"});
+        let mut client = spawn_inert_client().await;
+        client
+            .begin_source_attestation_turn("run-zero", heartbeat_source_policy(args.clone()))
+            .unwrap();
+        client.handle_session_update(&source_start(
+            "call-zero",
+            "mcp.gmail.search",
+            "gmail",
+            "search",
+            args.clone(),
+        ));
+        client.handle_session_update(&source_terminal(
+            "call-zero",
+            "completed",
+            args,
+            serde_json::json!({"count": 0, "items": []}),
+        ));
+        let evaluation = client.finish_source_attestation_turn().unwrap();
+        assert!(evaluation.all_checked());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_source_gate_accepts_fresh_failure_as_blocked() {
+        let args = serde_json::json!({"query": "fresh"});
+        let mut client = spawn_inert_client().await;
+        client
+            .begin_source_attestation_turn("run-blocked", heartbeat_source_policy(args.clone()))
+            .unwrap();
+        client.handle_session_update(&source_start(
+            "call-blocked",
+            "mcp.gmail.search",
+            "gmail",
+            "search",
+            args.clone(),
+        ));
+        client.handle_session_update(&source_terminal(
+            "call-blocked",
+            "failed",
+            args,
+            serde_json::json!({"error": "connector unavailable"}),
+        ));
+        let evaluation = client.finish_source_attestation_turn().unwrap();
+        assert!(matches!(
+            evaluation.checks[0].status,
+            crate::source_attestation::SourceCheckStatus::Blocked { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_source_gate_rejects_wrong_arguments_or_source() {
+        for (run_id, server, arguments) in [
+            (
+                "run-wrong-args",
+                "gmail",
+                serde_json::json!({"query": "stale"}),
+            ),
+            (
+                "run-wrong-source",
+                "drive",
+                serde_json::json!({"query": "fresh"}),
+            ),
+        ] {
+            let expected = serde_json::json!({"query": "fresh"});
+            let mut client = spawn_inert_client().await;
+            client
+                .begin_source_attestation_turn(run_id, heartbeat_source_policy(expected))
+                .unwrap();
+            client.handle_session_update(&source_start(
+                "call-wrong",
+                "mcp.gmail.search",
+                server,
+                "search",
+                arguments.clone(),
+            ));
+            client.handle_session_update(&source_terminal(
+                "call-wrong",
+                "completed",
+                arguments,
+                serde_json::json!({}),
+            ));
+            assert!(matches!(
+                client.finish_source_attestation_turn(),
+                Err(AcpError::SourceAttestation(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_source_gate_rejects_tool_call_replay_across_runs() {
+        let args = serde_json::json!({"query": "fresh"});
+        let mut client = spawn_inert_client().await;
+        client
+            .begin_source_attestation_turn("run-one", heartbeat_source_policy(args.clone()))
+            .unwrap();
+        client.handle_session_update(&source_start(
+            "replayed-call",
+            "mcp.gmail.search",
+            "gmail",
+            "search",
+            args.clone(),
+        ));
+        client.abandon_source_attestation_turn();
+
+        client
+            .begin_source_attestation_turn("run-two", heartbeat_source_policy(args.clone()))
+            .unwrap();
+        client.handle_session_update(&source_start(
+            "replayed-call",
+            "mcp.gmail.search",
+            "gmail",
+            "search",
+            args,
+        ));
+        assert!(matches!(
+            client.finish_source_attestation_turn(),
+            Err(AcpError::SourceAttestation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_source_gate_requires_every_configured_source() {
+        let policy = SourceQueryPolicy::from_json(
+            r#"{"version":1,"sources":[
+                {"state":"required","name":"gmail-primary","server":"gmail","tool":"search","arguments":{"query":"primary"},"titles":["mcp.gmail.search"]},
+                {"state":"required","name":"gmail-exceptions","server":"gmail","tool":"search","arguments":{"query":"exceptions"},"titles":["mcp.gmail.search"]},
+                {"state":"not-configured","name":"drive"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut client = spawn_inert_client().await;
+        client
+            .begin_source_attestation_turn("run-complete", policy)
+            .unwrap();
+        for (id, query) in [("primary", "primary"), ("exceptions", "exceptions")] {
+            let args = serde_json::json!({"query": query});
+            client.handle_session_update(&source_start(
+                id,
+                "mcp.gmail.search",
+                "gmail",
+                "search",
+                args.clone(),
+            ));
+            client.handle_session_update(&source_terminal(
+                id,
+                "completed",
+                args,
+                serde_json::json!({"count": 0}),
+            ));
+        }
+        let evaluation = client.finish_source_attestation_turn().unwrap();
+        assert!(evaluation.all_have_terminal_evidence());
+        assert_eq!(evaluation.checks.len(), 3);
     }
 }

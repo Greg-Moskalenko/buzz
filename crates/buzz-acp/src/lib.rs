@@ -10,6 +10,7 @@ mod pool_lifecycle;
 mod queue;
 mod relay;
 mod setup_mode;
+pub mod source_attestation;
 mod usage;
 
 pub use usage::TurnUsage;
@@ -1827,6 +1828,7 @@ async fn tokio_main() -> Result<()> {
             Some(include_str!("base_prompt.md"))
         },
         heartbeat_prompt: config.heartbeat_prompt.clone(),
+        heartbeat_source_policy: config.heartbeat_source_policy.clone(),
         cwd: std::env::current_dir()
             .unwrap_or_else(|_| std::path::PathBuf::from("/"))
             .to_string_lossy()
@@ -6222,6 +6224,7 @@ mod build_mcp_servers_tests {
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
             heartbeat_prompt: None,
+            heartbeat_source_policy: None,
             system_prompt: None,
             team_instructions: None,
             initial_message: None,
@@ -6444,6 +6447,7 @@ mod error_outcome_emission_tests {
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
             heartbeat_prompt: None,
+            heartbeat_source_policy: None,
             system_prompt: None,
             team_instructions: None,
             initial_message: None,
