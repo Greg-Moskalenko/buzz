@@ -705,10 +705,16 @@ fn local_start_serializes_spawn_with_restore_and_pair_reconcile() {
     let function_start = source
         .find("pub(super) async fn start_local_agent_with_preflight(")
         .expect("local start function exists");
+    // Bound the scan at the function's own top-level closing brace rather than
+    // at whatever item happens to follow it. The original anchor was the doc
+    // comment on the next function; 0.5.18 moved that function into
+    // `provider_deploy`, which silently deleted the anchor and would have made
+    // this test panic instead of fail. A column-zero `}` is structural and
+    // survives neighbours being renamed, moved, or extracted.
     let function_end = source[function_start..]
-        .find("/// Deploy an agent to a provider backend.")
-        .map(|offset| function_start + offset)
-        .expect("local start function boundary exists");
+        .find("\n}\n")
+        .map(|offset| function_start + offset + "\n}\n".len())
+        .expect("local start function has a top-level closing brace");
     let function = &source[function_start..function_end];
     let preflight_end = function
         .find("ensure_relay_mesh_for_record(app, mesh_model_id.as_deref(), allow_fresh_create_start).await?;")
